@@ -41,8 +41,8 @@
 초보자도 터미널에서 `./install.sh`만 실행하면 필요한 모든 구성 요소가 자동으로 설치됩니다.
 
 ```bash
-git clone <저장소-URL>
-cd AndroidApp
+git clone https://github.com/qua1121/tabdroid.git
+cd tabdroid
 chmod +x install.sh
 ./install.sh
 ```
@@ -109,4 +109,5 @@ chmod +x install.sh
 
 ## 라이선스 및 오픈소스 안내
 
+- 이 프로젝트는 **GNU General Public License v3.0 (GPL-3.0)** 라이선스를 따릅니다. 자세한 내용은 [LICENSE](LICENSE) 파일을 참고하세요.
 - TabDroid는 화면 미러링 및 제어 엔진으로 [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy) (`scrcpy-server v5.0.1`)를 사용하며, 설치 시 공식 GitHub 릴리스에서 바이너리를 내려받아 SHA-256 검증 후 사용합니다.

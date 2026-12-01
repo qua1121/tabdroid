@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "tabdroid"
 version = "0.1.0"
 description = "Linux multi-tab Android screen viewer and controller over USB and Wi-Fi"
+license = "GPL-3.0-or-later"
 requires-python = ">=3.10"
 dependencies = [
     "PySide6>=6.10.0",
