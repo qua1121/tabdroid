@@ -1,0 +1,4 @@
+PySide6>=6.10.0
+av>=16.0.0
+zeroconf>=0.145.0
+pytest>=8.0.0

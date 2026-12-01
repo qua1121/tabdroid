@@ -1,0 +1,22 @@
+# Python / Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+
+# Test / Tool caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Downloaded runtime binary (fetched & verified by install.sh)
+assets/scrcpy-server-*.jar
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

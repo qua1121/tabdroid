@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tabdroid"
+version = "0.1.0"
+description = "Linux multi-tab Android screen viewer and controller over USB and Wi-Fi"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.10.0",
+    "av>=16.0.0",
+    "zeroconf>=0.145.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+tabdroid = "tabdroid.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
