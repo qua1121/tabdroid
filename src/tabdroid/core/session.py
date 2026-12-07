@@ -13,6 +13,7 @@ from PySide6.QtCore import QObject, Signal
 
 from tabdroid.config import (
     AppConfig,
+    DEX_OVERLAY_SPEC,
     RESOLUTION_PRESET_MAP,
     SCRCPY_SERVER_FILENAME,
     SCRCPY_SERVER_VERSION,
@@ -44,6 +45,43 @@ def is_pure_ascii_injectable(text: str) -> bool:
     return all(0x20 <= ord(ch) <= 0x7E for ch in text)
 
 
+def build_scrcpy_server_args(
+    remote_jar: str,
+    scid_hex: str,
+    config: AppConfig,
+    display_id: int = 0,
+    new_display_size: str | None = None,
+) -> str:
+    """Build the remote `app_process ... com.genymobile.scrcpy.Server` command string."""
+    parts = [
+        f"CLASSPATH={remote_jar} app_process / com.genymobile.scrcpy.Server {SCRCPY_SERVER_VERSION}",
+        f"scid={scid_hex}",
+        "tunnel_forward=true",
+        "audio=false",
+        "video=true",
+        "control=true",
+        "cleanup=true",
+        "clipboard_autosync=true",
+    ]
+    if config.prevent_auto_lock:
+        parts.append("keep_active=true")
+        parts.append("stay_awake=true")
+
+    if display_id > 0:
+        parts.append(f"display_id={display_id}")
+        parts.append("power_on=false")
+    elif new_display_size is not None:
+        parts.append(f"new_display={new_display_size}")
+        parts.append("power_on=false")
+    else:
+        parts.append(f"max_size={config.max_size}")
+        parts.append("power_on=true")
+
+    parts.append(f"video_bit_rate={config.video_bit_rate}")
+    parts.append(f"max_fps={config.max_fps}")
+    return " ".join(parts)
+
+
 class DeviceSession(QObject):
     """Owns a single isolated scrcpy-server connection and display guard for one tab."""
 
@@ -63,6 +101,7 @@ class DeviceSession(QObject):
         config: AppConfig,
         display_guard: DisplayStateGuard,
         resolution_preset: str | None = None,
+        use_samsung_dex: bool = False,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -72,7 +111,11 @@ class DeviceSession(QObject):
         self.display_guard = display_guard
         preset = resolution_preset if resolution_preset is not None else config.resolution_preset
         self.resolution_preset = preset if preset in RESOLUTION_PRESET_MAP else "auto"
-        self._new_display_size: str | None = RESOLUTION_PRESET_MAP[self.resolution_preset][1]
+        self.use_samsung_dex = use_samsung_dex or (self.resolution_preset == "dex")
+        self._new_display_size: str | None = (
+            None if self.use_samsung_dex else RESOLUTION_PRESET_MAP[self.resolution_preset][1]
+        )
+        self._active_display_id: int = 0
 
         self._scid = secrets.randbelow(0x7FFFFFFF)
         self._scid_hex = f"{self._scid:08x}"
@@ -106,7 +149,11 @@ class DeviceSession(QObject):
 
     @property
     def uses_virtual_display(self) -> bool:
-        return self._new_display_size is not None
+        return self._new_display_size is not None or self.use_samsung_dex
+
+    @property
+    def active_display_id(self) -> int:
+        return self._active_display_id
 
     def start(self) -> None:
         """Start the scrcpy-server connection asynchronously on a worker thread."""
@@ -131,33 +178,28 @@ class DeviceSession(QObject):
             if not ok_fwd:
                 raise RuntimeError(f"ADB 포트 포워딩 실패: {fwd_msg}")
 
-            # Capture display state BEFORE launching scrcpy or altering brightness/power
+            # Capture display state BEFORE launching scrcpy or altering brightness/power/overlay
             self._snapshot = self.display_guard.capture_snapshot(self.serial)
 
-            if self._new_display_size is not None:
-                display_args = f"new_display={self._new_display_size} power_on=false"
+            if self.use_samsung_dex:
+                self._active_display_id = self._prepare_samsung_dex_display(jar_path)
             else:
-                display_args = f"max_size={self.config.max_size} power_on=true"
+                self._active_display_id = 0
+
+            server_cmd = build_scrcpy_server_args(
+                remote_jar=remote_jar,
+                scid_hex=self._scid_hex,
+                config=self.config,
+                display_id=self._active_display_id,
+                new_display_size=self._new_display_size,
+            )
 
             cmd = [
                 self.adb.adb_path,
                 "-s",
                 self.serial,
                 "shell",
-                (
-                    f"CLASSPATH={remote_jar} app_process / com.genymobile.scrcpy.Server "
-                    f"{SCRCPY_SERVER_VERSION} "
-                    f"scid={self._scid_hex} "
-                    "tunnel_forward=true "
-                    "audio=false "
-                    "video=true "
-                    "control=true "
-                    "cleanup=true "
-                    "clipboard_autosync=true "
-                    f"{display_args} "
-                    f"video_bit_rate={self.config.video_bit_rate} "
-                    f"max_fps={self.config.max_fps}"
-                ),
+                server_cmd,
             ]
             self._server_proc = subprocess.Popen(
                 cmd,
@@ -198,9 +240,9 @@ class DeviceSession(QObject):
             )
             self._ctrl_reader_thread.start()
 
-            # When using new_display, SET_DISPLAY_POWER targets the virtual display, not physical screen;
-            # therefore dim physical display with min_brightness instead of turning off the virtual display.
-            if self._new_display_size is not None:
+            # When using new_display or Samsung DeX (display_id > 0), SET_DISPLAY_POWER targets
+            # the virtual/secondary display, not the physical screen; dim physical display instead.
+            if self.uses_virtual_display:
                 effective = self.display_guard.apply_mode(
                     self._snapshot,
                     "min_brightness",
@@ -216,6 +258,35 @@ class DeviceSession(QObject):
         except Exception as exc:
             self.error_occurred.emit(str(exc))
             self.stop("연결 시작 중 오류가 발생했습니다.")
+
+    def _prepare_samsung_dex_display(self, jar_path) -> int:
+        """Locate an active secondary display or enable simulated secondary display for Samsung DeX."""
+        displays = self.adb.list_scrcpy_displays(self.serial, jar_path)
+        secondary = [d.display_id for d in displays if d.display_id != 0]
+        if secondary:
+            return secondary[-1]
+
+        overlay_spec = DEX_OVERLAY_SPEC
+        assert self._snapshot is not None
+        ok = self.display_guard.enable_simulated_secondary_display(self._snapshot, overlay_spec)
+        if not ok:
+            raise RuntimeError(
+                "ADB로 보조 디스플레이 시뮬레이션을 켤 수 없습니다. "
+                "기기에서 '개발자 옵션 → 보조 디스플레이 시뮬레이션 (external,secure)'을 직접 켠 뒤 다시 연결해 주세요."
+            )
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not self._stopping.is_set():
+            time.sleep(0.4)
+            displays = self.adb.list_scrcpy_displays(self.serial, jar_path)
+            secondary = [d.display_id for d in displays if d.display_id != 0]
+            if secondary:
+                return secondary[-1]
+
+        raise RuntimeError(
+            "Samsung DeX 보조 디스플레이를 찾지 못했습니다. "
+            "기기에서 '개발자 옵션 → 보조 디스플레이 시뮬레이션 (external,secure)'을 확인해 주세요."
+        )
 
     def _connect_sockets_with_retry(self, local_port: int) -> tuple[socket.socket, socket.socket]:
         """Connect video socket first, then control socket, waiting for server readiness."""
@@ -343,10 +414,10 @@ class DeviceSession(QObject):
     def switch_display_mode(self, mode: str) -> str:
         if self._snapshot is None:
             return mode
-        if self._new_display_size is not None and mode == "off":
+        if self.uses_virtual_display and mode == "off":
             self.display_mode_changed.emit(
                 "min_brightness",
-                "고정 해상도(가상 디스플레이) 모드에서는 물리 화면 보호를 위해 최소 밝기가 유지됩니다.",
+                "Samsung DeX 또는 고정 해상도 모드에서는 물리 화면 보호를 위해 최소 밝기가 유지됩니다.",
             )
             return "min_brightness"
         effective = self.display_guard.apply_mode(

@@ -74,6 +74,14 @@ class SettingsDialog(QDialog):
         self._restore_clip.setChecked(config.restore_clipboard_after_ime)
         form.addRow("", self._restore_clip)
 
+        self._prevent_auto_lock = QCheckBox("연결 중 기기 자동 잠금 방지 (15초 보안 정책 대응)")
+        self._prevent_auto_lock.setChecked(config.prevent_auto_lock)
+        form.addRow("", self._prevent_auto_lock)
+
+        self._samsung_dex = QCheckBox("삼성 기기 연결 시 자동으로 Samsung DeX 사용")
+        self._samsung_dex.setChecked(config.samsung_dex_enabled)
+        form.addRow("", self._samsung_dex)
+
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -89,5 +97,7 @@ class SettingsDialog(QDialog):
         self._config.max_fps = int(self._fps.currentData())
         self._config.clipboard_autosync = self._clipboard_sync.isChecked()
         self._config.restore_clipboard_after_ime = self._restore_clip.isChecked()
+        self._config.prevent_auto_lock = self._prevent_auto_lock.isChecked()
+        self._config.samsung_dex_enabled = self._samsung_dex.isChecked()
         self._config.save()
         self.accept()

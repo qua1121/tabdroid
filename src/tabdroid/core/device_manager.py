@@ -23,12 +23,14 @@ class DeviceInfo:
     host: str = ""
     port: int = 0
     model: str = ""
+    supports_samsung_dex: bool = False
 
 
 def merge_devices(
     raw_devices: list[AdbDeviceRaw],
     connect_endpoints: list[MdnsEndpoint],
     name_lookup: dict[str, str],
+    dex_lookup: dict[str, bool] | None = None,
 ) -> list[DeviceInfo]:
     """Merge connected ADB devices with discovered mDNS Wi-Fi endpoints."""
     result: list[DeviceInfo] = []
@@ -57,6 +59,7 @@ def merge_devices(
                 host=host,
                 port=port,
                 model=raw.model,
+                supports_samsung_dex=bool((dex_lookup or {}).get(raw.serial, False)),
             )
         )
 
@@ -158,19 +161,21 @@ class DeviceManager(QObject):
             try:
                 raw_list = self.adb.list_devices()
                 name_map: dict[str, str] = {}
+                dex_map: dict[str, bool] = {}
                 online_now: set[str] = set()
 
                 for raw in raw_list:
                     if raw.state == "device":
                         online_now.add(raw.serial)
                         name_map[raw.serial] = self.adb.get_friendly_name(raw.serial, raw.model)
+                        dex_map[raw.serial] = self.adb.is_samsung_dex_supported(raw.serial)
 
                 newly_online = online_now - self._known_online_serials
                 self._known_online_serials = online_now
                 for s in newly_online:
                     self.device_appeared_online.emit(s)
 
-                merged = merge_devices(raw_list, self._mdns.get_connect_endpoints(), name_map)
+                merged = merge_devices(raw_list, self._mdns.get_connect_endpoints(), name_map, dex_map)
                 with self._lock:
                     self._devices = merged
 

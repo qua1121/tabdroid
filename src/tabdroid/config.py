@@ -13,6 +13,7 @@ DEFAULT_DOWNLOAD_DIR = "/storage/emulated/0/Download"
 
 RESOLUTION_PRESETS: list[tuple[str, str, str | None]] = [
     ("auto", "기본 (기기 원본)", None),
+    ("dex", "Samsung DeX (1920×1080)", "1920x1080"),
     ("landscape_hd", "가로 HD (1280×720)", "1280x720"),
     ("landscape_fhd", "가로 FHD (1920×1080)", "1920x1080"),
     ("portrait_hd", "세로 HD (720×1280)", "720x1280"),
@@ -22,6 +23,11 @@ RESOLUTION_PRESET_MAP: dict[str, tuple[str, str | None]] = {
     key: (label, size) for key, label, size in RESOLUTION_PRESETS
 }
 
+DEX_OVERLAY_SPEC = "1920x1080/160,secure,own_content_only,should_show_system_decorations"
+DEX_OVERLAY_SPECS: dict[str, str] = {
+    key: DEX_OVERLAY_SPEC for key, _, _ in RESOLUTION_PRESETS
+}
+
 
 @dataclass
 class AppConfig:
@@ -29,6 +35,8 @@ class AppConfig:
 
     display_mode: str = "off"  # "off" | "min_brightness"
     resolution_preset: str = "auto"  # key in RESOLUTION_PRESET_MAP
+    prevent_auto_lock: bool = True
+    samsung_dex_enabled: bool = True
     max_size: int = 1600  # 0 = native resolution (used when resolution_preset == "auto")
     video_bit_rate: int = 8_000_000
     max_fps: int = 60

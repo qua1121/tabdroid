@@ -63,6 +63,7 @@ class DeviceTab(QWidget):
         self._connected_device: DeviceInfo | None = None
         self._connected_name: str = ""
         self._resolution_preset: str = config.resolution_preset
+        self._use_samsung_dex: bool = False
         self._pending_reconnect_device: DeviceInfo | None = None
         self._devices: list[DeviceInfo] = []
         self._transfer_worker: FileTransferWorker | None = None
@@ -176,11 +177,20 @@ class DeviceTab(QWidget):
         self._btn_home = QPushButton("홈")
         self._btn_recent = QPushButton("최근 앱")
         self._btn_rotate = QPushButton("회전")
+        self._btn_dex_mode = QPushButton("Samsung DeX")
+        self._btn_dex_mode.setVisible(False)
         self._btn_display_mode = QPushButton("화면 끄기 ↔ 최소 밝기")
         self._btn_disconnect = QPushButton("연결 해제")
         self._btn_disconnect.setStyleSheet("background-color: #DC2626; color: white; padding: 4px 10px;")
 
-        for b in (self._btn_back, self._btn_home, self._btn_recent, self._btn_rotate, self._btn_display_mode):
+        for b in (
+            self._btn_back,
+            self._btn_home,
+            self._btn_recent,
+            self._btn_rotate,
+            self._btn_dex_mode,
+            self._btn_display_mode,
+        ):
             b.setStyleSheet("background-color: #334155; color: #F8FAFC; padding: 4px 8px;")
             bar_layout.addWidget(b)
         bar_layout.addWidget(self._btn_disconnect)
@@ -189,6 +199,7 @@ class DeviceTab(QWidget):
         self._btn_home.clicked.connect(lambda: self._send_nav_key(AKEYCODE_HOME))
         self._btn_recent.clicked.connect(lambda: self._send_nav_key(AKEYCODE_APP_SWITCH))
         self._btn_rotate.clicked.connect(lambda: self._session.rotate_device() if self._session else None)
+        self._btn_dex_mode.clicked.connect(self._toggle_dex_mode)
         self._btn_display_mode.clicked.connect(self._toggle_display_mode)
         self._btn_disconnect.clicked.connect(self.disconnect_session)
 
@@ -236,6 +247,7 @@ class DeviceTab(QWidget):
         reselect_row = -1
         for idx, dev in enumerate(devices):
             badge = "[Wi-Fi]" if dev.connection_type == "wifi" else "[USB]"
+            dex_badge = " [Samsung DeX]" if dev.supports_samsung_dex else ""
             owner = self._dm.get_claiming_tab(dev.serial)
             if owner is not None and owner != self.tab_id:
                 suffix = " — (다른 탭에서 연결 중)"
@@ -248,7 +260,7 @@ class DeviceTab(QWidget):
             else:
                 suffix = " — (연결 가능)"
 
-            label = f"{badge}  {dev.display_name}   ({dev.serial}){suffix}"
+            label = f"{badge}{dex_badge}  {dev.display_name}   ({dev.serial}){suffix}"
             item = QListWidgetItem(label)
             item.setData(Qt.ItemDataRole.UserRole, idx)
             self._device_list.addItem(item)
@@ -328,7 +340,7 @@ class DeviceTab(QWidget):
 
     # --- Session Lifecycle ---
 
-    def _start_session(self, dev: DeviceInfo) -> None:
+    def _start_session(self, dev: DeviceInfo, use_dex_override: bool | None = None) -> None:
         if self._session is not None:
             return
         if not self._dm.claim_device(dev.serial, self.tab_id):
@@ -340,6 +352,18 @@ class DeviceTab(QWidget):
         self._claimed_serial = dev.serial
         self._connected_device = dev
         self._connected_name = dev.display_name
+        if use_dex_override is not None:
+            self._use_samsung_dex = use_dex_override and dev.supports_samsung_dex
+        elif self._resolution_preset == "dex":
+            self._use_samsung_dex = True
+        else:
+            self._use_samsung_dex = dev.supports_samsung_dex and self._config.samsung_dex_enabled and self._resolution_preset == "auto"
+
+        if self._use_samsung_dex and self._resolution_preset != "dex":
+            self._sync_resolution_combos("dex")
+
+        self._btn_dex_mode.setVisible(dev.supports_samsung_dex)
+        self._btn_dex_mode.setText("DeX → 일반 화면" if self._use_samsung_dex else "일반 → Samsung DeX")
 
         session = DeviceSession(
             adb=self._dm.adb,
@@ -347,6 +371,7 @@ class DeviceTab(QWidget):
             config=self._config,
             display_guard=self._display_guard,
             resolution_preset=self._resolution_preset,
+            use_samsung_dex=self._use_samsung_dex,
             parent=self,
         )
         self._session = session
@@ -374,7 +399,19 @@ class DeviceTab(QWidget):
     def _on_session_connected(self, serial: str, effective_mode: str) -> None:
         self._update_display_mode_button(effective_mode)
         mode_text = "물리 화면 꺼짐" if effective_mode == "off" else "최소 밝기 적용"
-        self._status_label.setText(f"연결됨 · {mode_text} · 파일 드래그 앤 드롭 지원")
+        lock_text = " · 자동 잠금 방지 활성" if self._config.prevent_auto_lock else ""
+        dex_text = (
+            f"Samsung DeX (Display #{self._session.active_display_id}) · "
+            if self._session and self._session.use_samsung_dex
+            else ""
+        )
+        self._status_label.setText(f"{dex_text}연결됨 · {mode_text}{lock_text} · 파일 드래그 앤 드롭 지원")
+
+    def _toggle_dex_mode(self) -> None:
+        if not self._session or not self._connected_device:
+            return
+        next_preset = "auto" if self._use_samsung_dex else "dex"
+        self._set_resolution_preset(next_preset, reconnect=True)
 
     def _on_video_size_changed(self, w: int, h: int) -> None:
         mode = self._session.applied_display_mode if self._session else "none"
@@ -410,9 +447,7 @@ class DeviceTab(QWidget):
     def _on_session_error(self, msg: str) -> None:
         self._status_label.setText(f"오류: {msg}")
 
-    def _set_resolution_preset(self, preset: str, reconnect: bool) -> None:
-        if not preset or preset == self._resolution_preset:
-            return
+    def _sync_resolution_combos(self, preset: str) -> None:
         self._resolution_preset = preset
         for combo in (self._selector_res_combo, self._toolbar_res_combo):
             idx = combo.findData(preset)
@@ -421,9 +456,15 @@ class DeviceTab(QWidget):
                 combo.setCurrentIndex(idx)
                 combo.blockSignals(False)
 
+    def _set_resolution_preset(self, preset: str, reconnect: bool) -> None:
+        if not preset or preset == self._resolution_preset:
+            return
+        self._sync_resolution_combos(preset)
+        self._use_samsung_dex = preset == "dex"
+
         if reconnect and self._session is not None and self._connected_device is not None:
             self._pending_reconnect_device = self._connected_device
-            self._status_label.setText("해상도 변경을 적용하기 위해 다시 연결하는 중...")
+            self._status_label.setText("해상도/모드 변경을 적용하기 위해 다시 연결하는 중...")
             self._session.stop("해상도 변경을 위해 재연결 중...", wait_cleanup=True)
 
     def _on_session_disconnected(self, reason: str) -> None:
@@ -438,7 +479,8 @@ class DeviceTab(QWidget):
         pending = self._pending_reconnect_device
         self._pending_reconnect_device = None
         if pending is not None:
-            QTimer.singleShot(150, lambda d=pending: self._start_session(d))
+            use_dex = self._use_samsung_dex
+            QTimer.singleShot(150, lambda d=pending, dex=use_dex: self._start_session(d, use_dex_override=dex))
             return
 
         self.title_changed.emit("새 기기 연결")

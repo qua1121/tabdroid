@@ -11,7 +11,39 @@ import subprocess
 import threading
 from typing import Callable
 
-from tabdroid.config import DEFAULT_DOWNLOAD_DIR, find_adb_binary
+from tabdroid.config import (
+    DEFAULT_DOWNLOAD_DIR,
+    SCRCPY_SERVER_FILENAME,
+    SCRCPY_SERVER_VERSION,
+    find_adb_binary,
+)
+
+
+@dataclass(frozen=True)
+class ScrcpyDisplayInfo:
+    """Display entry parsed from `scrcpy-server` `list_displays=true` output."""
+
+    display_id: int
+    width: int = 0
+    height: int = 0
+
+
+_DISPLAY_LINE_RE = re.compile(r"--display-id=(\d+)\s*(?:\((\d+)x(\d+)\))?")
+
+
+def parse_scrcpy_displays_output(output: str) -> list[ScrcpyDisplayInfo]:
+    """Parse display IDs and optional resolutions from scrcpy list_displays output."""
+    displays: list[ScrcpyDisplayInfo] = []
+    seen: set[int] = set()
+    for match in _DISPLAY_LINE_RE.finditer(output):
+        did = int(match.group(1))
+        if did in seen:
+            continue
+        seen.add(did)
+        w = int(match.group(2)) if match.group(2) else 0
+        h = int(match.group(3)) if match.group(3) else 0
+        displays.append(ScrcpyDisplayInfo(display_id=did, width=w, height=h))
+    return displays
 
 
 @dataclass(frozen=True)
@@ -75,6 +107,7 @@ class AdbClient:
     def __init__(self, adb_path: str | None = None) -> None:
         self._adb_path = adb_path
         self._name_cache: dict[str, str] = {}
+        self._dex_cache: dict[str, bool] = {}
         self._lock = threading.Lock()
 
     @property
@@ -236,3 +269,29 @@ class AdbClient:
             return True, remote_path
         rc_push, out_p, err_p = self._run(["-s", serial, "push", str(local_jar), remote_path], timeout=20.0)
         return rc_push == 0, (out_p + "\n" + err_p).strip()
+
+    def is_samsung_dex_supported(self, serial: str) -> bool:
+        """Return True if the device is a Samsung phone (supports One UI / Samsung DeX)."""
+        with self._lock:
+            if serial in self._dex_cache:
+                return self._dex_cache[serial]
+
+        rc_m, mfg, _ = self.shell(serial, ["getprop", "ro.product.manufacturer"], timeout=3.0)
+        supported = rc_m == 0 and "samsung" in mfg.strip().lower()
+
+        with self._lock:
+            self._dex_cache[serial] = supported
+        return supported
+
+    def list_scrcpy_displays(self, serial: str, local_jar: Path) -> list[ScrcpyDisplayInfo]:
+        """Query current displays via scrcpy-server `list_displays=true cleanup=false`."""
+        remote_jar = f"/data/local/tmp/{SCRCPY_SERVER_FILENAME}"
+        ok, _ = self.push_server_jar(serial, local_jar, remote_jar)
+        if not ok:
+            return []
+        cmd = (
+            f"CLASSPATH={remote_jar} app_process / com.genymobile.scrcpy.Server "
+            f"{SCRCPY_SERVER_VERSION} list_displays=true cleanup=false"
+        )
+        _rc, out, err = self.shell(serial, cmd, timeout=8.0)
+        return parse_scrcpy_displays_output(out + "\n" + err)

@@ -15,6 +15,7 @@ def test_resolution_presets_and_config_validation(tmp_path: Path, monkeypatch):
     cfg_file = tmp_path / "config.json"
     monkeypatch.setattr(AppConfig, "config_path", classmethod(lambda cls: cfg_file))
 
+    assert RESOLUTION_PRESET_MAP["dex"][1] == "1920x1080"
     assert RESOLUTION_PRESET_MAP["landscape_hd"][1] == "1280x720"
     assert RESOLUTION_PRESET_MAP["landscape_fhd"][1] == "1920x1080"
     assert RESOLUTION_PRESET_MAP["portrait_hd"][1] == "720x1280"
@@ -50,8 +51,9 @@ def test_frame_to_rgb24_fallback_on_enotsup():
 def test_session_stop_idempotent_and_non_deadlocking(tmp_path: Path):
     adb = MagicMock(spec=AdbClient)
     guard = DisplayStateGuard(adb, snapshots_dir=tmp_path)
-    sess = DeviceSession(adb, "TEST_SERIAL", AppConfig(), guard, resolution_preset="landscape_hd")
+    sess = DeviceSession(adb, "TEST_SERIAL", AppConfig(), guard, resolution_preset="dex")
     assert sess.uses_virtual_display is True
+    assert sess.use_samsung_dex is True
 
     reasons = []
     sess.disconnected.connect(lambda r: reasons.append(r))
