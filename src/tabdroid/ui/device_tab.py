@@ -59,6 +59,7 @@ class DeviceTab(QWidget):
         self._display_guard = display_guard
 
         self._session: DeviceSession | None = None
+        self._finishing_sessions: list[DeviceSession] = []
         self._claimed_serial: str | None = None
         self._connected_device: DeviceInfo | None = None
         self._connected_name: str = ""
@@ -387,6 +388,7 @@ class DeviceTab(QWidget):
         )
         session.error_occurred.connect(self._on_session_error)
         session.disconnected.connect(self._on_session_disconnected)
+        session.cleanup_finished.connect(lambda ok, s=session: self._on_session_cleanup_finished(s, ok))
 
         badge = "Wi-Fi" if dev.connection_type == "wifi" else "USB"
         self._active_title.setText(f"{dev.display_name} [{badge}]")
@@ -467,8 +469,21 @@ class DeviceTab(QWidget):
             self._status_label.setText("해상도/모드 변경을 적용하기 위해 다시 연결하는 중...")
             self._session.stop("해상도 변경을 위해 재연결 중...", wait_cleanup=True)
 
+    def _on_session_cleanup_finished(self, session: DeviceSession, restored_ok: bool) -> None:
+        if session in self._finishing_sessions:
+            self._finishing_sessions.remove(session)
+        if self._session is None and self._pending_reconnect_device is None:
+            if restored_ok:
+                self._selector_status.setText("연결이 깔끔하게 종료되었습니다. 보조 디스플레이와 화면 설정이 복원되었습니다.")
+            else:
+                self._selector_status.setText(
+                    "연결이 종료되었습니다. 기기가 다시 연결되면 남은 보조 디스플레이와 화면 설정이 자동 복구됩니다."
+                )
+
     def _on_session_disconnected(self, reason: str) -> None:
         self._canvas.set_session(None)
+        if self._session is not None and self._session not in self._finishing_sessions:
+            self._finishing_sessions.append(self._session)
         if self._claimed_serial:
             self._dm.release_device(self._claimed_serial, self.tab_id)
             self._claimed_serial = None
@@ -491,11 +506,14 @@ class DeviceTab(QWidget):
     def disconnect_session(self, wait_cleanup: bool = False) -> None:
         self._pending_reconnect_device = None
         if self._session is not None:
-            self._status_label.setText("연결 해제 및 기기 화면 복구 중...")
+            self._status_label.setText("연결 해제 및 보조 디스플레이·화면 복구 중...")
             self._session.stop(
-                "연결이 깔끔하게 종료되었습니다. 기기 화면 설정이 복원되었습니다.",
+                "연결 해제 중... 보조 디스플레이와 기기 화면 설정을 정리하고 있습니다.",
                 wait_cleanup=wait_cleanup,
             )
+        if wait_cleanup:
+            for finishing in list(self._finishing_sessions):
+                finishing.stop(wait_cleanup=True)
 
     # --- Drag & Drop File Transfer ---
 

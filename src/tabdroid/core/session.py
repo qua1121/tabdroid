@@ -93,6 +93,7 @@ class DeviceSession(QObject):
     ime_clipboard_restore_requested = Signal(str)
     error_occurred = Signal(str)
     disconnected = Signal(str)
+    cleanup_finished = Signal(bool)  # True if display/overlay restore succeeded
 
     def __init__(
         self,
@@ -261,13 +262,14 @@ class DeviceSession(QObject):
 
     def _prepare_samsung_dex_display(self, jar_path) -> int:
         """Locate an active secondary display or enable simulated secondary display for Samsung DeX."""
+        assert self._snapshot is not None
         displays = self.adb.list_scrcpy_displays(self.serial, jar_path)
         secondary = [d.display_id for d in displays if d.display_id != 0]
         if secondary:
+            self.display_guard.mark_dex_secondary_display_used(self._snapshot)
             return secondary[-1]
 
         overlay_spec = DEX_OVERLAY_SPEC
-        assert self._snapshot is not None
         ok = self.display_guard.enable_simulated_secondary_display(self._snapshot, overlay_spec)
         if not ok:
             raise RuntimeError(
@@ -552,23 +554,25 @@ class DeviceSession(QObject):
 
         if wait_cleanup and self._cleanup_thread is not None:
             if threading.current_thread() is not self._cleanup_thread:
-                self._cleanup_thread.join(timeout=2.5)
+                self._cleanup_thread.join(timeout=4.0)
 
     def _cleanup_worker(self) -> None:
+        restored_ok = True
+        # 1. Restore DeX secondary display (turn off overlay_display_devices) & brightness FIRST
+        try:
+            if self._snapshot is not None:
+                restored_ok = self.display_guard.restore(self._snapshot, set_display_power_fn=None)
+        except Exception:
+            restored_ok = False
+
+        # 2. Stop video decoder worker
         try:
             if self._decoder is not None:
                 self._decoder.stop(timeout=1.0)
         except Exception:
             pass
 
-        try:
-            if self._snapshot is not None:
-                # Physical power already sent over control socket if mode=="off";
-                # restore brightness & remove snapshot file here.
-                self.display_guard.restore(self._snapshot, set_display_power_fn=None)
-        except Exception:
-            pass
-
+        # 3. Terminate remote scrcpy-server process
         proc = self._server_proc
         self._server_proc = None
         if proc is not None and proc.poll() is None:
@@ -587,12 +591,15 @@ class DeviceSession(QObject):
         except Exception:
             pass
 
+        # 4. Remove ADB port forward
         if self._local_port is not None:
             try:
                 self.adb.remove_forward(self.serial, self._local_port)
             except Exception:
                 pass
             self._local_port = None
+
+        self.cleanup_finished.emit(restored_ok)
 
     def _send_control_raw(self, on: bool) -> bool:
         """Send display power packet during teardown (ignoring _stopping flag)."""

@@ -151,7 +151,7 @@ class MainWindow(QMainWindow):
     def close_tab_at(self, index: int) -> None:
         w = self._tabs.widget(index)
         if isinstance(w, DeviceTab):
-            w.disconnect_session()
+            w.disconnect_session(wait_cleanup=True)
         if self._tabs.count() <= 1:
             # Keep at least one empty selector tab open unless window is closing
             return

@@ -50,21 +50,29 @@ def test_build_scrcpy_server_args_keep_awake_and_modes():
 
 
 class _FakeOverlayAdb(AdbClient):
-    def __init__(self, initial_overlay: str | None = None) -> None:
+    def __init__(self, initial_overlay: str | None = None, offline: bool = False, sticky_delete: bool = False) -> None:
         super().__init__(adb_path="/usr/bin/adb")
         self.overlay = initial_overlay
+        self.offline = offline
+        self.sticky_delete = sticky_delete
         self.brightness = 120
         self.brightness_mode = 1
 
     def shell(self, serial: str, command, timeout: float = 5.0):
+        if self.offline:
+            return 1, "", "error: device not found"
         cmd = " ".join(command) if isinstance(command, list) else command
         if "settings get global overlay_display_devices" in cmd:
             return 0, f"{self.overlay if self.overlay is not None else 'null'}\n", ""
         if "settings put global overlay_display_devices" in cmd:
-            self.overlay = cmd.split()[-1]
+            if isinstance(command, list):
+                self.overlay = command[-1] or None
+            else:
+                self.overlay = cmd.split()[-1]
             return 0, "", ""
         if "settings delete global overlay_display_devices" in cmd:
-            self.overlay = None
+            if not self.sticky_delete:
+                self.overlay = None
             return 0, "", ""
         if "settings get system screen_brightness_mode" in cmd:
             return 0, f"{self.brightness_mode}\n", ""
@@ -89,18 +97,19 @@ def test_display_guard_overlay_enable_restore_and_orphan_recovery(tmp_path: Path
     assert snap.original_overlay_display_devices is None
     assert snap.managed_overlay is False
 
-    assert guard.enable_simulated_secondary_display(snap, "1920x1080/320,secure") is True
-    assert adb.overlay == "1920x1080/320,secure"
+    assert guard.enable_simulated_secondary_display(snap, "1920x1080/160,secure,own_content_only,should_show_system_decorations") is True
+    assert adb.overlay == "1920x1080/160,secure,own_content_only,should_show_system_decorations"
     assert snap.managed_overlay is True
+    assert snap.used_dex_secondary_display is True
 
-    guard.restore(snap)
+    assert guard.restore(snap) is True
     assert adb.overlay is None
     assert not snapshot_path_for("SAMSUNG1", tmp_path).exists()
 
     # Orphan crash recovery restores overlay_display_devices
     snap2 = guard.capture_snapshot("SAMSUNG2")
-    guard.enable_simulated_secondary_display(snap2, "1280x720/213,secure")
-    assert adb.overlay == "1280x720/213,secure"
+    guard.enable_simulated_secondary_display(snap2, "1920x1080/160,secure")
+    assert adb.overlay == "1920x1080/160,secure"
 
     guard_after_restart = DisplayStateGuard(adb, snapshots_dir=tmp_path)
     recovered = guard_after_restart.recover_orphaned_snapshots({"SAMSUNG2"})
@@ -108,14 +117,45 @@ def test_display_guard_overlay_enable_restore_and_orphan_recovery(tmp_path: Path
     assert adb.overlay is None
 
 
-def test_display_guard_preserves_manual_overlay(tmp_path: Path):
-    adb = _FakeOverlayAdb(initial_overlay="1920x1080/320,secure")
+def test_display_guard_turns_off_reused_dex_secondary_display_on_disconnect(tmp_path: Path):
+    adb = _FakeOverlayAdb(initial_overlay="1920x1080/160,secure")
     guard = DisplayStateGuard(adb, snapshots_dir=tmp_path)
 
-    snap = guard.capture_snapshot("SAMSUNG_MANUAL")
-    # managed_overlay remains False because user manually enabled it
-    guard.restore(snap)
-    assert adb.overlay == "1920x1080/320,secure"
+    snap = guard.capture_snapshot("SAMSUNG_REUSED")
+    guard.mark_dex_secondary_display_used(snap)
+    assert guard.restore(snap) is True
+    assert adb.overlay is None
+    assert not snapshot_path_for("SAMSUNG_REUSED", tmp_path).exists()
+
+
+def test_display_guard_retains_snapshot_when_offline_and_recovers_on_reconnect(tmp_path: Path):
+    adb = _FakeOverlayAdb(initial_overlay=None)
+    guard = DisplayStateGuard(adb, snapshots_dir=tmp_path)
+
+    snap = guard.capture_snapshot("SAMSUNG_UNPLUG")
+    guard.enable_simulated_secondary_display(snap, "1920x1080/160,secure")
+    assert adb.overlay == "1920x1080/160,secure"
+
+    # Simulate USB cable unplugged before disconnect cleanup
+    adb.offline = True
+    assert guard.restore(snap) is False
+    # Snapshot MUST remain on disk so reconnect recovers it!
+    assert snapshot_path_for("SAMSUNG_UNPLUG", tmp_path).is_file()
+
+    # Phone plugged back in -> orphan recovery turns off DeX overlay and removes snapshot
+    adb.offline = False
+    recovered = guard.recover_orphaned_snapshots({"SAMSUNG_UNPLUG"})
+    assert recovered == ["SAMSUNG_UNPLUG"]
+    assert adb.overlay is None
+    assert not snapshot_path_for("SAMSUNG_UNPLUG", tmp_path).exists()
+
+
+def test_display_guard_empty_string_fallback_when_delete_sticky(tmp_path: Path):
+    adb = _FakeOverlayAdb(initial_overlay="1920x1080/160,secure", sticky_delete=True)
+    guard = DisplayStateGuard(adb, snapshots_dir=tmp_path)
+
+    assert guard.disable_simulated_secondary_display("SAMSUNG_STICKY") is True
+    assert adb.overlay is None
 
 
 def test_config_persists_keep_awake_and_samsung_dex(tmp_path: Path, monkeypatch):

@@ -25,6 +25,7 @@ class DisplaySnapshot:
     applied_mode: str = "none"  # "off" | "min_brightness" | "none"
     original_overlay_display_devices: str | None = None
     managed_overlay: bool = False
+    used_dex_secondary_display: bool = False
     timestamp: float = 0.0
 
     def to_json(self) -> str:
@@ -41,6 +42,7 @@ class DisplaySnapshot:
             "applied_mode",
             "original_overlay_display_devices",
             "managed_overlay",
+            "used_dex_secondary_display",
             "timestamp",
         }
         filtered = {k: v for k, v in data.items() if k in valid_fields}
@@ -104,6 +106,11 @@ class DisplayStateGuard:
         self._save_snapshot(snap)
         return snap
 
+    def mark_dex_secondary_display_used(self, snap: DisplaySnapshot) -> None:
+        """Record that this session used a DeX secondary display so it is always turned off on disconnect."""
+        snap.used_dex_secondary_display = True
+        self._save_snapshot(snap)
+
     def enable_simulated_secondary_display(self, snap: DisplaySnapshot, overlay_spec: str) -> bool:
         """Enable Android Developer Options 'Simulate secondary displays' for Samsung DeX."""
         rc, _, _ = self.adb.shell(
@@ -113,9 +120,35 @@ class DisplayStateGuard:
         )
         if rc == 0:
             snap.managed_overlay = True
+            snap.used_dex_secondary_display = True
             self._save_snapshot(snap)
             return True
         return False
+
+    def disable_simulated_secondary_display(self, serial: str) -> bool:
+        """Turn off simulated secondary display and verify it is cleared (with empty-string fallback)."""
+        rc_del, _, _ = self.adb.shell(
+            serial,
+            ["settings", "delete", "global", "overlay_display_devices"],
+            timeout=3.0,
+        )
+        rc_get, out_get, _ = self.adb.shell(
+            serial,
+            ["settings", "get", "global", "overlay_display_devices"],
+            timeout=3.0,
+        )
+        if rc_get == 0:
+            val = out_get.strip()
+            if not val or val.lower() == "null":
+                return True
+            # Still non-empty on some OEMs -> explicitly set empty string to trigger ContentObserver
+            rc_put, _, _ = self.adb.shell(
+                serial,
+                ["settings", "put", "global", "overlay_display_devices", ""],
+                timeout=3.0,
+            )
+            return rc_put == 0
+        return rc_del == 0
 
     def apply_mode(
         self,
@@ -152,58 +185,58 @@ class DisplayStateGuard:
         self,
         snap: DisplaySnapshot,
         set_display_power_fn: Callable[[bool], bool] | None = None,
-    ) -> None:
-        """Restore display power and original brightness/auto-brightness settings."""
-        try:
-            if snap.applied_mode == "off" and set_display_power_fn is not None:
-                # Restore physical display power (ON if it was on or unknown; OFF if originally off)
-                target_on = True if snap.original_screen_on is None else snap.original_screen_on
-                set_display_power_fn(target_on)
+    ) -> bool:
+        """Restore secondary display (turn off DeX overlay first), display power, and brightness.
 
-            self._restore_brightness(snap)
-            self._restore_overlay(snap)
+        Returns True if all ADB restore operations succeeded; keeps the snapshot on disk if the
+        device was unreachable so `recover_orphaned_snapshots()` can clean up on reconnect.
+        """
+        overlay_ok = self._restore_overlay(snap)
 
-            # Fallback wake-up if original screen was ON and control channel was already closed
-            if snap.applied_mode == "off" and set_display_power_fn is None and snap.original_screen_on is True:
-                self.adb.shell(snap.serial, ["input", "keyevent", "224"], timeout=3.0)  # KEYCODE_WAKEUP
-        finally:
+        if snap.applied_mode == "off" and set_display_power_fn is not None:
+            target_on = True if snap.original_screen_on is None else snap.original_screen_on
+            set_display_power_fn(target_on)
+
+        brightness_ok = self._restore_brightness(snap)
+
+        # Fallback wake-up if original screen was ON and control channel was already closed
+        if snap.applied_mode == "off" and set_display_power_fn is None and snap.original_screen_on is True:
+            self.adb.shell(snap.serial, ["input", "keyevent", "224"], timeout=3.0)  # KEYCODE_WAKEUP
+
+        all_ok = overlay_ok and brightness_ok
+        if all_ok:
             self._delete_snapshot(snap.serial)
             snap.applied_mode = "none"
             snap.managed_overlay = False
+            snap.used_dex_secondary_display = False
+        return all_ok
 
     def _apply_min_brightness(self, serial: str) -> None:
         self.adb.shell(serial, ["settings", "put", "system", "screen_brightness_mode", "0"], timeout=3.0)
         self.adb.shell(serial, ["settings", "put", "system", "screen_brightness", "0"], timeout=3.0)
 
-    def _restore_overlay(self, snap: DisplaySnapshot) -> None:
-        if not snap.managed_overlay:
-            return
-        if snap.original_overlay_display_devices:
-            self.adb.shell(
-                snap.serial,
-                ["settings", "put", "global", "overlay_display_devices", snap.original_overlay_display_devices],
-                timeout=3.0,
-            )
-        else:
-            self.adb.shell(
-                snap.serial,
-                ["settings", "delete", "global", "overlay_display_devices"],
-                timeout=3.0,
-            )
+    def _restore_overlay(self, snap: DisplaySnapshot) -> bool:
+        if not (snap.used_dex_secondary_display or snap.managed_overlay):
+            return True
+        return self.disable_simulated_secondary_display(snap.serial)
 
-    def _restore_brightness(self, snap: DisplaySnapshot) -> None:
+    def _restore_brightness(self, snap: DisplaySnapshot) -> bool:
+        ok = True
         if snap.original_brightness is not None:
-            self.adb.shell(
+            rc, _, _ = self.adb.shell(
                 snap.serial,
                 ["settings", "put", "system", "screen_brightness", str(snap.original_brightness)],
                 timeout=3.0,
             )
+            ok = ok and (rc == 0)
         if snap.original_brightness_mode is not None:
-            self.adb.shell(
+            rc, _, _ = self.adb.shell(
                 snap.serial,
                 ["settings", "put", "system", "screen_brightness_mode", str(snap.original_brightness_mode)],
                 timeout=3.0,
             )
+            ok = ok and (rc == 0)
+        return ok
 
     def _save_snapshot(self, snap: DisplaySnapshot) -> None:
         path = snapshot_path_for(snap.serial, self._snapshots_dir)
@@ -232,12 +265,11 @@ class DisplayStateGuard:
             if snap.serial not in online_serials:
                 continue
 
-            try:
-                self._restore_brightness(snap)
-                self._restore_overlay(snap)
-                if snap.applied_mode == "off" and snap.original_screen_on is True:
-                    self.adb.shell(snap.serial, ["input", "keyevent", "224"], timeout=3.0)
+            overlay_ok = self._restore_overlay(snap)
+            brightness_ok = self._restore_brightness(snap)
+            if snap.applied_mode == "off" and snap.original_screen_on is True:
+                self.adb.shell(snap.serial, ["input", "keyevent", "224"], timeout=3.0)
+            if overlay_ok and brightness_ok:
                 recovered.append(snap.serial)
-            finally:
                 path.unlink(missing_ok=True)
         return recovered
